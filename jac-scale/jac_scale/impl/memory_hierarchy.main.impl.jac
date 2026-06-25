@@ -71,13 +71,22 @@ impl ScaleTieredMemory.commit(anchor: (Anchor | None) = None) -> None {
         }
         return;
     }
-    # Flush all L1 anchors to L3 (and L2 if available)
+    # Flush only DIRTY L1 anchors to L3 (and L2 if available). Dirty-check via a
+    # content hash: anchors merely READ (hash unchanged since load) are skipped —
+    # this kills the writes-on-read latency. Mutated/new anchors (hash differs)
+    # still flush, then their baseline hash is refreshed so the next commit skips.
+    import from jaclang.runtimelib.serializer { Serializer }
     for (_, mem_anchor) in list(self.__mem__.items()) {
         if not mem_anchor.persistent or not Jac.check_write_access(mem_anchor) {
             continue;
         }
+        new_hash = Serializer._compute_hash(mem_anchor);
+        if new_hash == getattr(mem_anchor, "hash", 0) {
+            continue;
+        }
         try {
             self.l3.put(mem_anchor);
+            mem_anchor.hash = new_hash;
             if self.l2 {
                 self.l2.put(mem_anchor);
             }

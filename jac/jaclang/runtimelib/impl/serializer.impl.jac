@@ -253,10 +253,25 @@ impl Serializer._deserialize_anchor(data: dict[str, object]) -> (Anchor | None) 
                 anchor.target = Serializer._id_to_stub(NodeAnchor, target_id);
             }
         }
+        # Baseline content hash at load time → the commit dirty-check compares
+        # against this; a read-only anchor's hash is unchanged → skipped (no
+        # writes-on-read). A mutated anchor's hash differs → flushed.
+        anchor.hash = Serializer._compute_hash(anchor);
         return anchor;
     } except Exception as e {
         logger.error(f"Failed to deserialize anchor: {e}");
         return None;
+    }
+}
+
+"""Stable content hash of an anchor (commit dirty-check)."""
+impl Serializer._compute_hash(anchor: object) -> int {
+    import from json { dumps }
+    try {
+        data = Serializer.serialize(anchor, include_type=True);
+        return hash(dumps(data, sort_keys=True));
+    } except Exception {
+        return 0;
     }
 }
 
