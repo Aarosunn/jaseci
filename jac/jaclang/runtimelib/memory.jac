@@ -102,9 +102,15 @@ the process exits. Used as the fast cache layer in TieredMemory.
 """
 obj VolatileMemory(Memory) {
     has __mem__: dict[UUID, Anchor] by postinit,
-        __gc__: set[Anchor] by postinit;
+        __gc__: set[Anchor] by postinit,
+        __dirty__: set[Anchor] by postinit;
 
     def postinit -> None;
+    # Incremental dirty tracking: anchors whose state changed since the last
+    # successful commit. commit iterates this set instead of scanning all of L1.
+    def mark_dirty(anchor: Anchor) -> None;
+    def discard_dirty(anchor: Anchor) -> None;
+    def get_dirty -> list[Anchor];
     def is_available -> bool;
     def get(id: UUID) -> (Anchor | None);
     def put(anchor: Anchor) -> None;

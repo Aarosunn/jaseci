@@ -45,9 +45,6 @@ obj Serializer {
     """Reconstruct object from serialized data."""
     static def deserialize(data: dict[str, object]) -> (object | None);
 
-    """Stable content hash of an anchor (commit dirty-check)."""
-    static def _compute_hash(anchor: object) -> int;
-
     # Internal helpers
     static def _serialize_value(
         val: object, include_type: bool, api_mode: bool = False

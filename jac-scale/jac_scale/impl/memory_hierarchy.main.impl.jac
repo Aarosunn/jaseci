@@ -8,6 +8,7 @@ impl ScaleTieredMemory.init(use_cache: bool = True) -> None {
     # L1: Initialize volatile memory (inherited from VolatileMemory via TieredMemory)
     self.__mem__ = {};
     self.__gc__ = set();
+    self.__dirty__ = set();
     # L2: Try to initialize Redis cache (replaces LocalCacheMemory)
     redis_backend = RedisBackend();
     self._cache_available = redis_backend.is_available();
@@ -66,30 +67,29 @@ impl ScaleTieredMemory.commit(anchor: (Anchor | None) = None) -> None {
             if self.l2 {
                 self.l2.put(typed_anchor);
             }
+            self.discard_dirty(typed_anchor);
         } except Exception as e {
             logger.warning(f"ScaleTieredMemory.commit(anchor) failed: {e}");
         }
         return;
     }
-    # Flush only DIRTY L1 anchors to L3 (and L2 if available). Dirty-check via a
-    # content hash: anchors merely READ (hash unchanged since load) are skipped —
-    # this kills the writes-on-read latency. Mutated/new anchors (hash differs)
-    # still flush, then their baseline hash is refreshed so the next commit skips.
-    import from jaclang.runtimelib.serializer { Serializer }
-    for (_, mem_anchor) in list(self.__mem__.items()) {
+    # Flush only DIRTY L1 anchors to L3 (and L2 if available). Cost is
+    # proportional to what changed, not total L1 size — a warm request that only
+    # read anchors leaves __dirty__ empty and does zero writes, killing the
+    # writes-on-read latency. A successful flush clears the anchor's dirty
+    # markers; a failed flush keeps them so the next commit retries.
+    for mem_anchor in list(self.__dirty__) {
         if not mem_anchor.persistent or not Jac.check_write_access(mem_anchor) {
-            continue;
-        }
-        new_hash = Serializer._compute_hash(mem_anchor);
-        if new_hash == getattr(mem_anchor, "hash", 0) {
+            # Not persistable now — drop the marker (re-marked if it changes again).
+            self.discard_dirty(mem_anchor);
             continue;
         }
         try {
             self.l3.put(mem_anchor);
-            mem_anchor.hash = new_hash;
             if self.l2 {
                 self.l2.put(mem_anchor);
             }
+            self.discard_dirty(mem_anchor);
         } except Exception as e {
             logger.warning(
                 f"ScaleTieredMemory.commit flush failed for anchor "
@@ -114,4 +114,5 @@ impl ScaleTieredMemory.close -> None {
     # Clear L1 (inherited from VolatileMemory)
     self.__mem__.clear();
     self.__gc__.clear();
+    self.__dirty__.clear();
 }

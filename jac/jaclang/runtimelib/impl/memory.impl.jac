@@ -21,6 +21,26 @@ glob logger = logging.getLogger(__name__);
 impl VolatileMemory.postinit -> None {
     self.__mem__ = {};
     self.__gc__ = set();
+    self.__dirty__ = set();
+}
+
+"""Mark an anchor as changed since the last commit."""
+impl VolatileMemory.mark_dirty(anchor: Anchor) -> None {
+    self.__dirty__.add(anchor);
+}
+
+"""Clear an anchor's dirty marker after a successful flush."""
+impl VolatileMemory.discard_dirty(anchor: Anchor) -> None {
+    self.__dirty__.discard(anchor);
+    arch = anchor.__dict__.get('archetype');
+    if arch is not None {
+        arch.__dict__.pop('__jac_dirty_fields__', None);
+    }
+}
+
+"""Snapshot of anchors marked dirty since the last commit."""
+impl VolatileMemory.get_dirty -> list[Anchor] {
+    return list(self.__dirty__);
 }
 
 """In-memory storage is always available."""
@@ -36,6 +56,9 @@ impl VolatileMemory.get(id: UUID) -> (Anchor | None) {
 """Store an anchor."""
 impl VolatileMemory.put(anchor: Anchor) -> None {
     self.__mem__[anchor.id] = anchor;
+    # An explicit put is a write: ensure it flushes at commit. Read-through
+    # promotion uses direct __mem__ assignment (not put), so reads stay clean.
+    self.__dirty__.add(anchor);
 }
 
 """Remove an anchor by ID and track for garbage collection."""
@@ -49,6 +72,7 @@ impl VolatileMemory.delete(id: UUID) -> None {
 impl VolatileMemory.close -> None {
     self.__mem__.clear();
     self.__gc__.clear();
+    self.__dirty__.clear();
 }
 
 """Check if an anchor is in memory."""
@@ -684,6 +708,7 @@ impl TieredMemory.postinit -> None {
     # Initialize L1 (inherited from VolatileMemory)
     self.__mem__ = {};
     self.__gc__ = set();
+    self.__dirty__ = set();
     # Initialize L2 cache if requested
     if self.use_cache {
         self.l2 = LocalCacheMemory();
@@ -800,6 +825,8 @@ impl TieredMemory.put(anchor: Anchor) -> None {
     import from jaclang { JacRuntimeInterface as Jac }
     # Always write to L1 (self.__mem__ inherited from VolatileMemory)
     self.__mem__[anchor.id] = anchor;
+    # An explicit put is a write — mark dirty so commit re-flushes it.
+    self.__dirty__.add(anchor);
     # Write-through to L2 (cache) if enabled
     if self.l2 {
         self.l2.put(anchor);
@@ -844,6 +871,7 @@ impl TieredMemory.close -> None {
     # Clear L1 (inherited from VolatileMemory)
     self.__mem__.clear();
     self.__gc__.clear();
+    self.__dirty__.clear();
 }
 
 """Check if anchor exists in any tier."""
@@ -880,9 +908,50 @@ impl TieredMemory.reset_l3_fetch_count -> None {
     }
 }
 
-"""Commit - syncs L3 persistence if available."""
+"""Commit - flush only dirty L1 anchors to L3, then sync.
+
+Cost is proportional to what changed (the dirty set), not total L1 size, so a
+warm request that only read anchors does zero writes. A successful flush clears
+the anchor's dirty markers; a failed flush keeps them so the next commit retries.
+"""
 impl TieredMemory.commit(anchor: (Anchor | None) = None) -> None {
-    if self.l3 {
-        self.l3.sync();
+    import from jaclang { JacRuntimeInterface as Jac }
+    if self.l3 is None {
+        self.__dirty__.clear();
+        return;
     }
+    # Single-anchor commit.
+    if anchor is not None {
+        if (
+            isinstance(anchor, Anchor)
+            and anchor.persistent
+            and Jac.check_write_access(anchor)
+        ) {
+            try {
+                self.l3.put(anchor);
+                self.discard_dirty(anchor);
+            } except Exception as e {
+                logger.warning(f"TieredMemory.commit(anchor) failed: {e}");
+            }
+        }
+        self.l3.sync();
+        return;
+    }
+    # Flush only dirty anchors (snapshot so discard can mutate the live set).
+    for mem_anchor in list(self.__dirty__) {
+        if not mem_anchor.persistent or not Jac.check_write_access(mem_anchor) {
+            # Not persistable now — drop the marker (re-marked if it changes again).
+            self.discard_dirty(mem_anchor);
+            continue;
+        }
+        try {
+            self.l3.put(mem_anchor);
+            self.discard_dirty(mem_anchor);
+        } except Exception as e {
+            logger.warning(
+                f"TieredMemory.commit flush failed for anchor {mem_anchor.id}: {e}"
+            );
+        }
+    }
+    self.l3.sync();
 }

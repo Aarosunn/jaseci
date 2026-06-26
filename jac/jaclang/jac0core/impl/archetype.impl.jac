@@ -168,6 +168,9 @@ impl Anchor.__getstate__(self: Anchor) -> dict[(str, Any)] {
         unlinked = object.__new__(self.archetype.__class__);
         unlinked.__dict__.update(self.archetype.__dict__);
         unlinked.__dict__.pop('__jac__', None);
+        # Transient dirty marker must never be persisted — a reloaded anchor
+        # must come back clean (empty dirty fields, absent from any dirty set).
+        unlinked.__dict__.pop('__jac_dirty_fields__', None);
         return {
             'id': self.id,
             'archetype': unlinked,
@@ -272,9 +275,17 @@ impl NodeAnchor.get_topology_index(self: NodeAnchor) -> Any {
     return TopologyIndex();
 }
 
-"""Set topology index — stores live object directly, no encoding."""
+"""Set topology index — stores live object directly, no encoding.
+
+The GTI blob lives on this NodeAnchor and is serialized from the cache at
+write time. Assigning the cache attribute bypasses the archetype field-write
+hook (it is a private anchor attribute), so the root anchor is marked dirty
+explicitly here — otherwise topology updates would never flush. This runs only
+on topology mutations (edge create/destroy, node destroy), never on reads.
+"""
 impl NodeAnchor.set_topology_index(self: NodeAnchor, index: Any) -> None {
     self._topology_index_cache = index;
+    Archetype._mark_dirty(self);
 }
 
 """Serialize Edge Anchor."""
@@ -318,6 +329,50 @@ impl Archetype.__repr__(self: Archetype) -> str {
 """Override access validation."""
 impl Archetype.__jac_access__(self: Archetype) -> (AccessLevel | str | int | None) {
     return None;
+}
+
+"""Register an anchor in its memory's dirty set (best-effort, never raises).
+
+Reached via the active execution context so any insertion path into L1
+(`put`, read-through promotion) is covered without per-site instrumentation.
+"""
+impl Archetype._mark_dirty(anchor: object) -> None {
+    try {
+        import from jaclang { JacRuntimeInterface as Jac }
+        mem = Jac.get_context().mem;
+        marker = getattr(mem, 'mark_dirty', None);
+        if marker is not None {
+            marker(anchor);
+        }
+    } except Exception {
+        ;
+    }
+}
+
+"""Track field mutations incrementally for cheap dirty detection.
+
+A public field write records the mutated field name on the archetype
+(`__jac_dirty_fields__`) and registers the owning anchor in its memory's
+dirty set, so commit flushes only changed anchors instead of scanning L1.
+Private/dunder attributes and writes before the anchor materializes (e.g.
+during construction or deserialization) are ignored.
+"""
+impl Archetype.__setattr__(self: Archetype, name: str, value: object) -> None {
+    object.__setattr__(self, name, value);
+    if name.startswith('_') {
+        return;
+    }
+    anchor = self.__dict__.get('__jac__');
+    if anchor is None {
+        return;
+    }
+    df = self.__dict__.get('__jac_dirty_fields__');
+    if df is None {
+        df = set();
+        object.__setattr__(self, '__jac_dirty_fields__', df);
+    }
+    df.add(name);
+    Archetype._mark_dirty(anchor);
 }
 
 """Override repr for archetype."""
